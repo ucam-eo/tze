@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown, Sun } from 'lucide-svelte';
+  import { ChevronDown, Sun } from '@lucide/svelte';
   import { sourceManager, metadata } from '../stores/zarr';
   import { segmentPolygons } from '../stores/segmentation';
   import { fullDepth, loadedDepth, estimateBytes, formatBytes } from '../stores/depth';
@@ -34,12 +34,8 @@
   // long, so it cannot run on a region loaded at a shallower depth.
   const regionDepth = $derived($loadedDepth || null);
   const needsUpgrade = $derived(!!regionDepth && !!$fullDepth && regionDepth < $fullDepth);
-  const upgradeBytes = $derived.by(() => {
-    const cs = $metadata?.chunkShape;
-    if (!cs || !$fullDepth) return 0;
-    const tiles = $roiRegions.reduce((n, r) => n + r.chunkKeys.length, 0);
-    return estimateBytes(tiles, cs[0], cs[1], $fullDepth);
-  });
+  const upgradeBytes = $derived(
+    estimateBytes($roiRegions.flatMap(r => r.chunkKeys), $metadata, $fullDepth));
 
   async function runUpgrade() {
     upgrading = true;

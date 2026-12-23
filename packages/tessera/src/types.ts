@@ -12,6 +12,12 @@ export interface TesseraOptions {
    * @defaultValue 4
    */
   concurrency?: number;
+
+  /**
+   * Year to read, on stores with a time axis.
+   * @defaultValue The latest.
+   */
+  year?: number;
 }
 
 /**
@@ -44,8 +50,18 @@ export interface StoreMetadata {
   /** Spatial array shape `[height, width]` (spatial dims only). */
   shape: [number, number, number];
 
-  /** Spatial chunk shape `[tileH, tileW, nBands]`. */
+  /** Region tile shape `[tileH, tileW, nBands]`: a chunk, or part of a wide one. */
   chunkShape: [number, number, number];
+
+  /**
+   * Shape of the embeddings array's own chunks, `[height, width, bands]`
+   * (v2 only).
+   *
+   * @remarks
+   * The least that can be read. Spatially it may span several region tiles,
+   * and it may hold only some of the bands.
+   */
+  storageChunk?: [number, number, number];
 
   /** Number of embedding dimensions (typically 128). */
   nBands: number;
@@ -124,9 +140,9 @@ export interface StoreMetadata {
    * Matryoshka embedding depths from `geoemb:depths`, ascending.
    *
    * @remarks
-   * Present only on stores that ship truncated copies of the embeddings
-   * array. Each entry names a Zarr array holding a byte-exact prefix of the
-   * full vector, so a shallower depth reads proportionally fewer bytes.
+   * Present on stores that ship truncated copies of the embeddings array, or
+   * that chunk its band axis. Each entry names the Zarr array to read a prefix
+   * of the full vector from, for proportionally fewer bytes.
    * Absent or empty on stores with only the full-depth array.
    */
   geoemb_depths?: DepthDescriptor[];

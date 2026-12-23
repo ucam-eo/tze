@@ -13,11 +13,21 @@ import type { CachedChunk, MaplibreDisplayOptions } from './types.js';
 import { WorkerPool } from './worker-pool.js';
 import { RegionLoadingAnimation } from './region-loading-animation.js';
 import { clearZarrProtocolCache } from './zarr-tile-protocol.js';
-import { rgbaToCanvas, renderRegionCanvas } from './chunk-renderer.js';
+import { rgbaToCanvas, renderRegionCanvas, renderWindowCanvas, fixedStretch } from './chunk-renderer.js';
 
 export type MaplibreTesseraOptions = MaplibreDisplayOptions;
 
-type ResolvedDisplayOptions = Required<Omit<MaplibreDisplayOptions, 'globalPreviewBounds'>> & {
+/**
+ * Largest viewport, in embedding pixels, to preview from the embeddings.
+ *
+ * @remarks
+ * They have no overviews, so every visible chunk is read whole. This is 40
+ * chunks of 512 pixels, about 40 MB, or zoom 11 to 12 on a laptop screen.
+ */
+const MAX_PREVIEW_PIXELS = 40 * 512 * 512;
+
+type ResolvedDisplayOptions = Required<Omit<MaplibreDisplayOptions, 'globalPreviewBounds' | 'onPreviewGate'>> & {
+  onPreviewGate?: (tooFar: boolean) => void;
   globalPreviewBounds?: [number, number, number, number];
 };
 
@@ -44,6 +54,8 @@ export class MaplibreTesseraSource {
   private abortHandler: ((e: PromiseRejectionEvent) => void) | null = null;
   /** Suppresses per-tile debug messages during batch loading. */
   private batchLoading = false;
+  /** Bands the viewport preview shows. */
+  private previewBands: [number, number, number] = [0, 1, 2];
   /** Region-wide loading animation (covers entire ROI polygon). */
   private regionAnimation: RegionLoadingAnimation | null = null;
 
@@ -56,6 +68,8 @@ export class MaplibreTesseraSource {
       maxLoadPerUpdate: options?.maxLoadPerUpdate ?? 80,
       globalPreviewUrl: options?.globalPreviewUrl ?? '',
       globalPreviewBounds: options?.globalPreviewBounds,
+      previewContrast: options?.previewContrast ?? 0,
+      onPreviewGate: options?.onPreviewGate,
     };
   }
 
@@ -85,14 +99,17 @@ export class MaplibreTesseraSource {
       if (e.reason?.name === 'AbortError') e.preventDefault();
     };
     window.addEventListener('unhandledrejection', this.abortHandler);
-    map.on('error', (e: { error?: Error }) => {
-      if (e.error?.name === 'AbortError') return;
+    map.on('error', (e) => {
+      if ((e.error as Error | undefined)?.name === 'AbortError') return;
     });
 
     // Source must already be open — verify metadata is available
     if (!this.source.metadata) {
       throw new Error('[MaplibreTesseraSource] TesseraSource is not open. Call source.open() before addTo().');
     }
+
+    // Only the leading bands are read for a preview.
+    if (Math.max(...this.opts.bands) < this.source.previewDepth) this.previewBands = this.opts.bands;
 
     // Add zarr-layer preview if global preview URL is configured
     if (this.opts.globalPreviewUrl) {
@@ -151,6 +168,14 @@ export class MaplibreTesseraSource {
   setBands(bands: [number, number, number]): void {
     this.opts.bands = bands;
     this.recolorAllChunks();
+    // Redraw the viewport from cached reads. It holds only the leading bands,
+    // so it keeps its last colours when others are chosen.
+    if (this.drawsFromEmbeddings && Math.max(...bands) < this.source.previewDepth) {
+      for (const key of this.chunkCache.keys()) this.removeChunkFromMap(key);
+      this.chunkCache.clear();
+      this.previewBands = bands;
+      this.updateVisibleChunks();
+    }
   }
 
   /** Set the opacity of all tile layers (0-1). */
@@ -216,9 +241,10 @@ export class MaplibreTesseraSource {
     if (!this.map || !this.source.metadata || !this.source.embeddingRegion) return;
     const region = this.source.embeddingRegion;
 
-    // Remove old per-tile chunk layers (they'll be replaced by the single region canvas)
+    // Remove old per-tile chunk layers (they'll be replaced by the single region
+    // canvas). Preview chunks have a grid of their own and extend past the region.
     const { loaded, gridCols } = region;
-    const nTiles = loaded.length;
+    const nTiles = this.drawsFromEmbeddings ? 0 : loaded.length;
     for (let t = 0; t < nTiles; t++) {
       if (!loaded[t]) continue;
       const ci = region.ciMin + Math.floor(t / gridCols);
@@ -229,7 +255,11 @@ export class MaplibreTesseraSource {
     }
 
     // Render the region canvas via the pure function
-    const canvas = renderRegionCanvas(region, this.opts.bands);
+    const canvas = renderRegionCanvas(
+      region, this.opts.bands,
+      this.drawsFromEmbeddings
+        ? fixedStretch(this.source.metadata.geoemb_model, this.opts.bands) : null,
+    );
     if (!canvas) return;
 
     // Place the single canvas as a region-wide ImageSource
@@ -528,7 +558,10 @@ export class MaplibreTesseraSource {
   }
 
   private chunkUtmBounds(ci: number, cj: number): UtmBounds {
-    const { r0, r1, c0, c1 } = this.chunkPixelBounds(ci, cj);
+    return this.utmBoundsOf(this.chunkPixelBounds(ci, cj));
+  }
+
+  private utmBoundsOf({ r0, r1, c0, c1 }: ChunkBounds): UtmBounds {
     const t = this.source.metadata!.transform;
     const px = t[0];
     const originE = t[2];
@@ -542,12 +575,51 @@ export class MaplibreTesseraSource {
   }
 
   private chunkCorners(ci: number, cj: number) {
-    return this.source.projection!.chunkCornersToLngLat(this.chunkUtmBounds(ci, cj));
+    return this.cornersOf(this.chunkPixelBounds(ci, cj));
+  }
+
+  private cornersOf(bounds: ChunkBounds) {
+    return this.source.projection!.chunkCornersToLngLat(this.utmBoundsOf(bounds));
   }
 
   // ---------------------------------------------------------------------------
   // Private: viewport loading
   // ---------------------------------------------------------------------------
+
+  /** Whether the preview is read from a v2 store's embeddings, having no other. */
+  private get drawsFromEmbeddings(): boolean {
+    return !this.opts.globalPreviewUrl && this.source.metadata?.version === 'v2';
+  }
+
+  /** Spatial chunk `[height, width]` that viewport loading reads and draws. */
+  private get viewChunk(): [number, number] {
+    const meta = this.source.metadata!;
+    const [h, w] = (this.drawsFromEmbeddings && meta.storageChunk) || meta.chunkShape;
+    return [h, w];
+  }
+
+  /** Pixel bounds of a viewport chunk. */
+  private viewChunkPixels(ci: number, cj: number): ChunkBounds {
+    const [h, w] = this.viewChunk;
+    const [rows, cols] = this.source.metadata!.shape;
+    return {
+      r0: ci * h, r1: Math.min(ci * h + h, rows),
+      c0: cj * w, c1: Math.min(cj * w + w, cols),
+    };
+  }
+
+  /**
+   * Whether a viewport chunk reaches the zone's own six degrees.
+   *
+   * @remarks
+   * Neighbouring zones store the ground either side of their boundary twice.
+   */
+  private inOwnZone(ci: number, cj: number): boolean {
+    const { utmZone } = this.source.metadata!;
+    const lngs = this.cornersOf(this.viewChunkPixels(ci, cj)).map(c => c[0]);
+    const west = utmZone * 6 - 186;
+    return Math.max(...lngs) > west && Math.min(...lngs) < west + 6;
+  }
 
   private visibleChunkIndices(): [number, number][] {
     const store = this.source._store;
@@ -564,7 +636,7 @@ export class MaplibreTesseraSource {
     const minN = Math.min(sw[1], se[1]) - 1000;
     const maxN = Math.max(ne[1], nw[1]) + 1000;
 
-    const cs = store.meta.chunkShape;
+    const cs = this.viewChunk;
     const s = store.meta.shape;
     const t = store.meta.transform;
     const px = t[0];
@@ -578,10 +650,17 @@ export class MaplibreTesseraSource {
     const ciMin = Math.max(0, Math.floor((originN - maxN) / (cs[0] * px)));
     const ciMax = Math.min(nChunksRow - 1, Math.floor((originN - minN) / (cs[0] * px)));
 
+    if (this.drawsFromEmbeddings) {
+      const chunks = Math.max(0, ciMax - ciMin + 1) * Math.max(0, cjMax - cjMin + 1);
+      const tooFar = chunks * cs[0] * cs[1] > MAX_PREVIEW_PIXELS;
+      this.opts.onPreviewGate?.(tooFar);
+      if (tooFar) return [];
+    }
+
     const result: [number, number][] = [];
     for (let ci = ciMin; ci <= ciMax; ci++) {
       for (let cj = cjMin; cj <= cjMax; cj++) {
-        result.push([ci, cj]);
+        if (!this.drawsFromEmbeddings || this.inOwnZone(ci, cj)) result.push([ci, cj]);
       }
     }
     return result;
@@ -626,8 +705,8 @@ export class MaplibreTesseraSource {
       const proj = this.source.projection!;
       const [cE, cN] = proj.forward(center.lng, center.lat);
       toLoad.sort((a, b) => {
-        const ba = this.chunkUtmBounds(a[0], a[1]);
-        const bb = this.chunkUtmBounds(b[0], b[1]);
+        const ba = this.utmBoundsOf(this.viewChunkPixels(a[0], a[1]));
+        const bb = this.utmBoundsOf(this.viewChunkPixels(b[0], b[1]));
         const da = Math.hypot((ba.minE + ba.maxE) / 2 - cE, (ba.minN + ba.maxN) / 2 - cN);
         const db = Math.hypot((bb.minE + bb.maxE) / 2 - cE, (bb.minN + bb.maxN) / 2 - cN);
         return da - db;
@@ -638,18 +717,13 @@ export class MaplibreTesseraSource {
       toLoad.length = this.opts.maxLoadPerUpdate;
     }
 
-    let done = 0;
-    const concurrency = 4; // default concurrency for viewport tiles
-
-    for (let i = 0; i < toLoad.length; i += concurrency) {
-      if (signal.aborted) break;
-      const batch = toLoad.slice(i, i + concurrency);
-      await Promise.all(batch.map(([ci, cj]) =>
-        this.loadChunk(ci, cj, signal).then(() => {
-          done++;
-        }),
-      ));
-    }
+    const worker = async () => {
+      while (!signal.aborted && toLoad.length > 0) {
+        const [ci, cj] = toLoad.shift()!;
+        await this.loadChunk(ci, cj, signal);
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
 
     // LRU eviction
     if (this.chunkCache.size > this.opts.maxCached) {
@@ -671,6 +745,11 @@ export class MaplibreTesseraSource {
     if (!store) return;
     const key = this.chunkKey(ci, cj);
     if (this.chunkCache.has(key)) return;
+
+    if (this.drawsFromEmbeddings) {
+      await this.loadPreviewChunk(ci, cj, signal);
+      return;
+    }
 
     try {
       const { r0, r1, c0, c1 } = this.chunkPixelBounds(ci, cj);
@@ -716,15 +795,41 @@ export class MaplibreTesseraSource {
     }
   }
 
+  /** Load a viewport chunk's leading bands and draw three of them. */
+  private async loadPreviewChunk(ci: number, cj: number, signal: AbortSignal): Promise<void> {
+    const bands = this.previewBands;
+    const { r0, r1, c0, c1 } = this.viewChunkPixels(ci, cj);
+    try {
+      const block = await this.source.fetchDepthWindow({
+        depth: this.source.previewDepth,
+        r0, c0, height: r1 - r0, width: c1 - c0, signal,
+      });
+      if (!block || signal.aborted || !this.map) return;
+      const canvas = renderWindowCanvas(
+        block.emb, block.width, block.height, block.nBands, bands,
+        fixedStretch(this.source.metadata?.geoemb_model, bands),
+      );
+      const ids = canvas
+        ? this.addChunkToMap(ci, cj, canvas)
+        : { sourceId: null, layerId: null };
+      this.chunkCache.set(this.chunkKey(ci, cj), { ci, cj, canvas, ...ids });
+    } catch (err) {
+      // Not cached, so that the next move tries again.
+      if ((err as Error).name === 'AbortError' || signal.aborted) return;
+      this.debug('error', `Preview chunk [${ci},${cj}] failed: ${(err as Error).message}`);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Private: map layer operations
   // ---------------------------------------------------------------------------
 
   private addChunkToMap(ci: number, cj: number, canvas: HTMLCanvasElement) {
-    const key = this.chunkKey(ci, cj);
+    // Zones share a grid, so the indices alone would collide between them.
+    const key = `${this.source.metadata!.epsg}_${this.chunkKey(ci, cj)}`;
     const sourceId = `zarr-chunk-src-${key}`;
     const layerId = `zarr-chunk-lyr-${key}`;
-    const corners = this.chunkCorners(ci, cj);
+    const corners = this.cornersOf(this.viewChunkPixels(ci, cj));
     const dataUrl = canvas.toDataURL('image/png');
 
     if (this.map!.getLayer(layerId)) this.map!.removeLayer(layerId);
@@ -757,12 +862,18 @@ export class MaplibreTesseraSource {
   // Private: preview layer
   // ---------------------------------------------------------------------------
 
+  /** Tile URL template of the global preview. */
+  private get previewTiles(): string {
+    const { globalPreviewUrl, previewContrast } = this.opts;
+    const query = previewContrast > 0 ? `?contrast=${previewContrast}` : '';
+    return `zarr://${globalPreviewUrl}/rgb/{z}/{x}/{y}${query}`;
+  }
+
   private addPreviewLayer(): void {
     if (!this.map || !this.opts.globalPreviewUrl) return;
 
     this.removePreviewLayer();
 
-    const variable = 'rgb';
     const sourceId = 'zarr-global-preview-src';
     const layerId = 'zarr-global-preview-lyr';
 
@@ -777,7 +888,7 @@ export class MaplibreTesseraSource {
     try {
       this.map.addSource(sourceId, {
         type: 'raster',
-        tiles: [`zarr://${this.opts.globalPreviewUrl}/${variable}/{z}/{x}/{y}`],
+        tiles: [this.previewTiles],
         tileSize: 256,
         minzoom: 0,
         maxzoom: 14,

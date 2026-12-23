@@ -1,8 +1,13 @@
 <script lang="ts">
-  import maplibregl from 'maplibre-gl';
+  import * as maplibregl from 'maplibre-gl';
+  import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
+  import 'maplibre-gl/dist/maplibre-gl.css';
   import { onMount } from 'svelte';
   import { registerZarrProtocol } from '@ucam-eo/maplibre-tessera';
   import { mapInstance } from './stores/map';
+
+  // Bundled, MapLibre cannot find its worker by itself.
+  maplibregl.setWorkerUrl(maplibreWorkerUrl);
 
   // Register zarr:// tile protocol once at module load
   registerZarrProtocol(maplibregl);
@@ -15,11 +20,11 @@
   import ToolSwitcher from './components/ToolSwitcher.svelte';
   import ZarrExplorer from './components/ZarrExplorer.svelte';
   import type SimilaritySearch from './components/SimilaritySearch.svelte';
-  import { sourceManager, displayManager } from './stores/zarr';
+  import { sourceManager, displayManager, previewTooFar } from './stores/zarr';
   import { get } from 'svelte/store';
   import { activeClass, classes, labels, addLabel, removeLabel, isClassified, classificationStore } from './stores/classifier';
   import { activeTool } from './stores/tools';
-  import { zones } from './stores/stac';
+  import { zones, openZonesInView } from './stores/stac';
   import { pointInBbox } from './lib/stac';
   import { segmentPolygons, segmentVisible } from './stores/segmentation';
   import { explorerHover, explorerPinned, explorerTileEmb, explorerPixel } from './stores/zarr-explorer';
@@ -37,6 +42,10 @@
   let mapContainer: HTMLDivElement;
   let similarityRef: SimilaritySearch | undefined = $state();
   let terraDraw: TerraDraw | undefined = $state();
+  /** When the last shape was completed. */
+  let drawFinishedAt = -Infinity;
+  /** How long after that a click still belongs to the shape. */
+  const DRAW_CLICK_MS = 300;
   let catalogModalOpen = $state(true);
   let osmModalOpen = $state(false);
   let osmAutoImport = $state(false);
@@ -261,13 +270,14 @@
       // Terra-draw for polygon/rectangle drawing
       const draw = new TerraDraw({
         adapter: new TerraDrawMapLibreGLAdapter({ map }),
-        modes: [new TerraDrawPolygonMode(), new TerraDrawRectangleMode()],
+        modes: [new TerraDrawPolygonMode(), new TerraDrawRectangleMode({ drawInteraction: 'click-drag' })],
       });
       terraDraw = draw;
       draw.on('finish', (id: string | number, ctx: { action: string }) => {
         if (ctx.action === 'draw') {
           const feat = draw.getSnapshotFeature(id);
           if (feat) {
+            drawFinishedAt = performance.now();
             roiDrawing.set(false);
             addRegion(feat as GeoJSON.Feature).then((proceeded) => {
               if (!proceeded) roiDrawing.set(true);
@@ -275,11 +285,6 @@
           }
         }
       });
-
-      // Start with drawing active only if not in explorer mode
-      if (get(activeTool) !== 'explorer') {
-        roiDrawing.set(true);
-      }
 
       // 3D buildings — visible when map is pitched, at zoom >= 15
       map.addSource('buildings-3d-src', {
@@ -573,10 +578,12 @@
       }, 250);
     });
 
-    // Map click — dispatched based on active tool
+    // Map click — dispatched based on active tool, unless it is drawing a shape
     // NOTE: use get() to read stores inside imperative callbacks —
     // the $ prefix only works in Svelte's reactive context.
     map.on('click', (e) => {
+      // The click that completes a shape arrives after drawing has been turned off.
+      if (get(roiDrawing) || performance.now() - drawFinishedAt < DRAW_CLICK_MS) return;
       const tool = get(activeTool);
       const mgr = get(sourceManager);
       if (!mgr) return;
@@ -641,21 +648,7 @@
     });
 
     // Lazily open zone sources as the user pans into new zones
-    map.on('moveend', () => {
-      const dm = get(displayManager);
-      const sm = get(sourceManager);
-      if (!dm || !sm) return;
-      const center = map.getCenter();
-      const currentZones = get(zones);
-      for (const zone of currentZones) {
-        if (pointInBbox(center.lng, center.lat, zone.bbox)) {
-          if (!sm.getOpenSource(zone.id)) {
-            dm.getDisplaySource(zone.id);
-          }
-          break;
-        }
-      }
-    });
+    map.on('moveend', openZonesInView);
 
     return () => { map.remove(); $mapInstance = null; };
   });
@@ -663,7 +656,8 @@
   // Activate/deactivate terra-draw based on roiDrawing store
   $effect(() => {
     const draw = terraDraw;
-    if (!draw) return;
+    const map = $mapInstance;
+    if (!draw || !map) return;
     const drawing = $roiDrawing;
     const mode = $drawMode;
     if (drawing) {
@@ -672,16 +666,20 @@
     } else {
       if (draw.enabled) draw.stop();
     }
+    // Where clicks pick pixels or place corners, two in a row must not zoom.
+    // Set last, as terra-draw changes this too.
+    if (drawing || $activeTool === 'similarity' || $activeTool === 'classifier') map.doubleClickZoom.disable();
+    else map.doubleClickZoom.enable();
   });
 
   $effect(() => {
     const map = $mapInstance;
     if (!map) return;
     const canvas = map.getCanvasContainer();
-    if ($activeTool === 'explorer') {
-      canvas.style.cursor = 'pointer';
-    } else if ($roiDrawing) {
+    if ($roiDrawing) {
       canvas.style.cursor = 'crosshair';
+    } else if ($activeTool === 'explorer') {
+      canvas.style.cursor = 'pointer';
     } else if ($activeTool === 'similarity') {
       canvas.style.cursor = 'cell';
     } else if ($activeTool === 'classifier' && $activeClass) {
@@ -839,6 +837,15 @@
 
 <!-- Welcome modal (first visit only) -->
 <WelcomeModal />
+
+<!-- Shown for stores whose preview is drawn from the embeddings themselves -->
+{#if $previewTooFar}
+  <div class="absolute bottom-10 left-1/2 -translate-x-1/2 bg-black/70 backdrop-blur-sm
+              text-[11px] text-gray-300 font-mono px-3 py-1.5 rounded
+              border border-gray-800/40 z-10 pointer-events-none whitespace-nowrap">
+    Zoom in to see the embeddings
+  </div>
+{/if}
 
 <!-- Coordinates (desktop only — no mousemove on mobile) -->
 <div class="hidden sm:block absolute bottom-2 right-4 bg-black/70 backdrop-blur-sm

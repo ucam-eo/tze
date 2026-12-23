@@ -13,7 +13,7 @@
    * there is none.
    */
   import { get } from 'svelte/store';
-  import { Play, Pause } from 'lucide-svelte';
+  import { Play, Pause } from '@lucide/svelte';
   import { sourceManager, metadata } from '../stores/zarr';
   import { explorerPinned } from '../stores/zarr-explorer';
   import { alignDepthWindow, type DepthWindow } from '@ucam-eo/tessera';
@@ -87,8 +87,8 @@
       const w = alignDepthWindow(globalRow, globalCol, WINDOW, meta.shape[0], meta.shape[1]);
       const pixels = w.height * w.width;
 
-      // Bands 0-2 are identical at every depth, so read the cheapest array.
-      const depth = src.depths[0] ?? meta.nBands;
+      // Bands 0-2 are identical at every depth, so read as few as possible.
+      const depth = src.previewDepth;
 
       // Skip years the store has no shard for rather than fetching them.
       const available = await mgr.probeYearData(sel.zoneId, sel.ci, sel.cj);

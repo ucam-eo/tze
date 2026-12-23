@@ -6,6 +6,7 @@
   import MatryoshkaPanel from './MatryoshkaPanel.svelte';
   import TileTimelapse from './TileTimelapse.svelte';
   import { get } from 'svelte/store';
+  import { parseIcechunkUrl } from '@ucam-eo/tessera';
 
   // --- Animated fingerprint canvas ---
   let fpCanvasEl = $state<HTMLCanvasElement>(undefined!);
@@ -218,7 +219,7 @@
       if (myGen !== tileStatsGen) return;
 
       // Use library API — handles region cache, fetch, dequantization, v1/v2 layouts
-      const tile = await src.fetchTileEmbeddings(hover.ci, hover.cj);
+      const tile = await src.fetchTileEmbeddings(hover.ci, hover.cj, src.browseDepth);
       if (!tile || myGen !== tileStatsGen) { tileStatsLoading = false; return; }
 
       // Use library stats computation
@@ -263,7 +264,7 @@
       const px = await src.findValidPixel(hover.ci, hover.cj);
       if (!px || myGen !== temporalGen) { temporalLoading = false; return; }
 
-      const results = await src.fetchTemporalPixel(hover.ci, hover.cj, px.row, px.col);
+      const results = await src.fetchTemporalPixel(hover.ci, hover.cj, px.row, px.col, src.browseDepth);
       if (myGen !== temporalGen) return;
       temporalData = results;
     } catch { /* fetch failed */ }
@@ -413,7 +414,8 @@
               <span class="text-gray-500">Lon/Lat SE</span>
               <span class="text-gray-400 tabular-nums">{se[0].toFixed(4)}, {se[1].toFixed(4)}</span>
             {/if}
-            {#if meta.years && meta.years.length > 0}
+            <!-- Icechunk names its chunks opaquely, so there is nothing to link to. -->
+            {#if meta.years && meta.years.length > 0 && !parseIcechunkUrl(meta.url)}
               {@const latestT = meta.years.length - 1}
               {@const baseUrl = meta.url}
               <span class="text-gray-500">Shard URL</span>

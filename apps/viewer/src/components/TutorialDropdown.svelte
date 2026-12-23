@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ChevronDown, GraduationCap } from 'lucide-svelte';
+  import { ChevronDown, GraduationCap } from '@lucide/svelte';
   import { tutorialRegistry, activeTutorial, startTutorial } from '../stores/tutorial';
 
   let dropdownOpen = $state(false);

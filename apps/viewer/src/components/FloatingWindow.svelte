@@ -7,7 +7,7 @@
    * survives close/reopen within a session, and is clamped back into view on
    * resize so a window dragged to an edge cannot strand itself off-screen.
    */
-  import { X } from 'lucide-svelte';
+  import { X } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
 
   interface Props {

@@ -21,6 +21,8 @@ export default defineConfig({
       '/zarr': 'http://localhost:9999',
     },
   },
+  // It finds its .wasm next to itself, which pre-bundling would break.
+  optimizeDeps: { exclude: ['@earthmover/icechunk'] },
   resolve: {
     alias: {
       '@ucam-eo/maplibre-tessera': path.resolve(

@@ -1,4 +1,5 @@
 import { derived, writable, get } from 'svelte/store';
+import type { StoreMetadata } from '@ucam-eo/tessera';
 import { metadata } from './zarr';
 
 /**
@@ -70,9 +71,26 @@ export const upgradeState = writable<
   { kind: 'idle' } | { kind: 'running' } | { kind: 'done'; depth: number; tiles: number } | { kind: 'error'; message: string }
 >({ kind: 'idle' });
 
-/** Estimated decoded size of `tiles` tiles at `depth`, in bytes. */
-export function estimateBytes(tiles: number, tileH: number, tileW: number, depth: number): number {
-  return tiles * tileH * tileW * depth;
+/**
+ * Decoded bytes read to load tiles at `depth`.
+ *
+ * @param keys - Tiles, as `zoneId:ci_cj`. Repeats are counted once.
+ *
+ * @remarks
+ * Storage chunks are read whole, so where they are wider than a tile this
+ * counts the chunks touched, not the tiles.
+ */
+export function estimateBytes(keys: Iterable<string>, meta: StoreMetadata | null, depth: number): number {
+  if (!meta) return 0;
+  const [tileH, tileW] = meta.chunkShape;
+  const [h, w] = meta.storageChunk ?? meta.chunkShape;
+  const chunks = new Set<string>();
+  for (const key of keys) {
+    const sep = key.lastIndexOf(':');
+    const [ci, cj] = key.slice(sep + 1).split('_').map(Number);
+    chunks.add(`${key.slice(0, sep)}:${Math.floor(ci * tileH / h)}_${Math.floor(cj * tileW / w)}`);
+  }
+  return chunks.size * h * w * depth;
 }
 
 /** Human-readable byte count. */

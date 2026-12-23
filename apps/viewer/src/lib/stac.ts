@@ -1,3 +1,5 @@
+import { parseIcechunkUrl, readIcechunkCatalog } from '@ucam-eo/tessera';
+
 export interface ZoneDescriptor {
   id: string;                // e.g. "utm30_2025"
   utmZone: number;           // e.g. 30
@@ -23,12 +25,136 @@ export interface CatalogResult {
   globalBounds: [number, number, number, number] | null;
 }
 
+/** Throw unless a store's root attributes name a TESSERA model. */
+function requireTesseraModel(rootAttrs: Record<string, unknown>): void {
+  const model = (rootAttrs['geoemb:model'] as string) ?? '';
+  // Either hosted at geotessera.org, or by huggingface.co/geotessera.
+  if (!model.includes('geotessera')) {
+    throw new Error(`Expected a tessera store (geoemb:model containing "geotessera"), got "${model}"`);
+  }
+}
+
+/** Describe a UTM zone from its group's attributes; `null` if it is not one. */
+function describeZone(
+  rootUrl: string, name: string, attrs: Record<string, unknown>,
+): ZoneDescriptor | null {
+  const m = /^utm(\d{2})$/.exec(name);
+  if (!m) return null;
+
+  const projCode = attrs['proj:code'] as string;
+  if (!projCode) return null;
+  // Derive UTM zone from EPSG code
+  const epsg = parseInt(projCode.split(':')[1], 10);
+  const utmZone = epsg > 32600 && epsg <= 32660 ? epsg - 32600
+                 : epsg > 32700 && epsg <= 32760 ? epsg - 32700
+                 : parseInt(m[1], 10);  // fallback: parse from group name
+
+  const transform = attrs['spatial:transform'] as number[];
+  const shape = attrs['spatial:shape'] as number[];
+  if (!transform || !shape) return null;
+
+  const originN = transform[5];
+  const pixelSize = transform[0];
+  const westLon = (utmZone - 1) * 6 - 180;
+  const eastLon = utmZone * 6 - 180;
+  // Approximate lat bounds from northing
+  const approxLatN = Math.min(84, originN / 111320);
+  const approxLatS = Math.max(-80, (originN - shape[0] * pixelSize) / 111320);
+
+  return {
+    id: name,
+    utmZone,
+    epsg,
+    bbox: [westLon, approxLatS, eastLon, approxLatN],
+    geometry: {
+      type: 'Polygon',
+      coordinates: [[
+        [westLon, approxLatS],
+        [eastLon, approxLatS],
+        [eastLon, approxLatN],
+        [westLon, approxLatN],
+        [westLon, approxLatS],
+      ]],
+    },
+    zarrUrl: `${rootUrl}${name}`,
+  };
+}
+
+/** Bounding box of all zones, or `null` if there are none. */
+function unionBounds(zones: ZoneDescriptor[]): [number, number, number, number] | null {
+  if (zones.length === 0) return null;
+  return [
+    Math.min(...zones.map(z => z.bbox[0])),
+    Math.min(...zones.map(z => z.bbox[1])),
+    Math.max(...zones.map(z => z.bbox[2])),
+    Math.max(...zones.map(z => z.bbox[3])),
+  ];
+}
+
+/** Whether a preview pyramid can be read; one that cannot is done without. */
+async function previewExists(url: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    return (await fetch(`${url}/zarr.json`, { signal })).ok;
+  } catch { return false; }
+}
+
 /**
- * Load a tessera store directly from a zarr URL.
- * Discovers zones from consolidated metadata in the root zarr.json.
+ * Load a tessera store published as an Icechunk repository.
+ *
+ * @remarks
+ * These carry no global preview of their own. Without a `previewUrl` that can
+ * be read, the map draws one from the embeddings.
  */
-export async function loadStore(storeUrl: string, signal?: AbortSignal): Promise<CatalogResult> {
+async function loadIcechunkStore(
+  repoUrl: string, previewUrl?: string, signal?: AbortSignal,
+): Promise<CatalogResult> {
+  const [{ attributes, groups }, hasPreview] = await Promise.all([
+    readIcechunkCatalog(repoUrl),
+    previewUrl ? previewExists(previewUrl, signal) : false,
+  ]);
+  requireTesseraModel(attributes);
+
+  const zones: ZoneDescriptor[] = [];
+  // The time axis also has years not yet, or never, filled in.
+  const years = new Set<number>();
+  for (const { name, attributes: attrs } of groups) {
+    const zone = describeZone(`${repoUrl}/`, name, attrs);
+    if (!zone) continue;
+    zones.push(zone);
+    for (const y of (attrs['years_complete'] as number[] | undefined) ?? []) years.add(y);
+  }
+  if (zones.length === 0) throw new Error('No UTM zones found in this Icechunk repository');
+  zones.sort((a, b) => a.utmZone - b.utmZone);
+
+  const availableYears = [...years].sort((a, b) => a - b).map(String);
+  const globalPreviewUrl = hasPreview && previewUrl ? previewUrl : null;
+  return {
+    zones,
+    availableYears,
+    // The pyramid has no time axis, so every year shares it.
+    globalPreviewUrls: globalPreviewUrl
+      ? Object.fromEntries(availableYears.map(y => [y, globalPreviewUrl]))
+      : {},
+    globalPreviewUrl,
+    globalBounds: globalPreviewUrl ? [-180, -90, 180, 90] : unionBounds(zones),
+  };
+}
+
+/**
+ * Load a tessera store directly from a URL.
+ * Discovers zones from consolidated metadata in the root zarr.json, or from
+ * the groups of an Icechunk repository.
+ *
+ * @param previewUrl - `global_rgb` pyramid kept outside the store, used for
+ *   Icechunk repositories.
+ */
+export async function loadStore(
+  storeUrl: string, previewUrl?: string, signal?: AbortSignal,
+): Promise<CatalogResult> {
   const resolvedUrl = new URL(storeUrl, window.location.href).href;
+  const icechunk = parseIcechunkUrl(resolvedUrl);
+  if (icechunk) return loadIcechunkStore(icechunk.repoUrl, previewUrl, signal);
+
   const rootUrl = resolvedUrl.endsWith('/') ? resolvedUrl : resolvedUrl + '/';
 
   // Fetch root zarr.json (includes consolidated metadata)
@@ -36,10 +162,7 @@ export async function loadStore(storeUrl: string, signal?: AbortSignal): Promise
   const rootAttrs = (rootMeta.attributes ?? {}) as Record<string, unknown>;
 
   // Detect tessera store from geoemb:model URL
-  const geoemModel = (rootAttrs['geoemb:model'] as string) ?? '';
-  if (!geoemModel.includes('geotessera.org')) {
-    throw new Error(`Expected a tessera store (geoemb:model containing "geotessera.org"), got "${geoemModel}"`);
-  }
+  requireTesseraModel(rootAttrs);
 
   // Derive years from the first zone's time coordinate array (via consolidated metadata)
   let years: number[] = [];
@@ -50,58 +173,9 @@ export async function loadStore(storeUrl: string, signal?: AbortSignal): Promise
   } | undefined;
 
   const zones: ZoneDescriptor[] = [];
-  const zonePattern = /^utm(\d{2})$/;
-
-  if (consolidated?.metadata) {
-    for (const [name, groupMeta] of Object.entries(consolidated.metadata)) {
-      const m = zonePattern.exec(name);
-      if (!m) continue;
-
-      const attrs = (groupMeta.attributes ?? {}) as Record<string, unknown>;
-      const projCode = attrs['proj:code'] as string;
-      if (!projCode) continue;
-      // Derive UTM zone from EPSG code
-      const epsgNum = parseInt(projCode.split(':')[1], 10);
-      const utmZone = epsgNum > 32600 && epsgNum <= 32660 ? epsgNum - 32600
-                     : epsgNum > 32700 && epsgNum <= 32760 ? epsgNum - 32700
-                     : parseInt(m[1], 10);  // fallback: parse from group name
-
-      const epsg = parseInt(projCode.split(':')[1], 10);
-      const transform = attrs['spatial:transform'] as number[];
-      const shape = attrs['spatial:shape'] as number[];
-      if (!transform || !shape) continue;
-
-      // Compute WGS84 bbox from UTM extent
-      const originE = transform[2];
-      const originN = transform[5];
-      const pixelSize = transform[0];
-      const [H, W] = shape;
-      const westLon = (utmZone - 1) * 6 - 180;
-      const eastLon = utmZone * 6 - 180;
-      // Approximate lat bounds from northing
-      const maxN = originN;
-      const minN = originN - H * pixelSize;
-      const approxLatN = Math.min(84, maxN / 111320);
-      const approxLatS = Math.max(-80, minN / 111320);
-
-      zones.push({
-        id: name,
-        utmZone,
-        epsg,
-        bbox: [westLon, approxLatS, eastLon, approxLatN],
-        geometry: {
-          type: 'Polygon',
-          coordinates: [[
-            [westLon, approxLatS],
-            [eastLon, approxLatS],
-            [eastLon, approxLatN],
-            [westLon, approxLatN],
-            [westLon, approxLatS],
-          ]],
-        },
-        zarrUrl: `${rootUrl}${name}`,
-      });
-    }
+  for (const [name, groupMeta] of Object.entries(consolidated?.metadata ?? {})) {
+    const zone = describeZone(rootUrl, name, (groupMeta.attributes ?? {}) as Record<string, unknown>);
+    if (zone) zones.push(zone);
   }
 
   zones.sort((a, b) => a.utmZone - b.utmZone);
@@ -146,14 +220,7 @@ export async function loadStore(storeUrl: string, signal?: AbortSignal): Promise
     }
   } catch { /* no global preview */ }
 
-  if (!globalBounds && zones.length > 0) {
-    globalBounds = [
-      Math.min(...zones.map(z => z.bbox[0])),
-      Math.min(...zones.map(z => z.bbox[1])),
-      Math.max(...zones.map(z => z.bbox[2])),
-      Math.max(...zones.map(z => z.bbox[3])),
-    ];
-  }
+  globalBounds ??= unionBounds(zones);
 
   return {
     zones,

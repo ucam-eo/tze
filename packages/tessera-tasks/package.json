@@ -40,27 +40,34 @@
     "docs:html": "typedoc"
   },
   "peerDependencies": {
-    "@tensorflow/tfjs-core": ">=4.0.0",
     "@tensorflow/tfjs-backend-webgl": ">=4.0.0",
+    "@tensorflow/tfjs-core": ">=4.0.0",
     "onnxruntime-web": ">=1.20.0"
   },
   "peerDependenciesMeta": {
-    "@tensorflow/tfjs-core": { "optional": true },
-    "@tensorflow/tfjs-backend-webgl": { "optional": true },
-    "onnxruntime-web": { "optional": true }
+    "@tensorflow/tfjs-core": {
+      "optional": true
+    },
+    "@tensorflow/tfjs-backend-webgl": {
+      "optional": true
+    },
+    "onnxruntime-web": {
+      "optional": true
+    }
   },
   "dependencies": {
     "@ucam-eo/tessera": "workspace:*"
   },
   "devDependencies": {
-    "@types/geojson": "^7946.0.16",
-    "typedoc": "^0.28.0",
-    "typedoc-plugin-markdown": "^4.0.0",
-    "@tensorflow/tfjs-core": "^4.22.0",
     "@tensorflow/tfjs-backend-webgl": "^4.22.0",
-    "onnxruntime-web": "^1.24.2",
-    "typescript": "^5.7.0",
-    "vite": "^8.0.0",
-    "vitest": "^3.0.0"
+    "@tensorflow/tfjs-core": "^4.22.0",
+    "@types/geojson": "^7946.0.16",
+    "@types/node": "^26.6.12",
+    "onnxruntime-web": "^1.31.1",
+    "typedoc": "^0.28.20",
+    "typedoc-plugin-markdown": "^4.14.1",
+    "typescript": "^6.0.0",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
   }
 }

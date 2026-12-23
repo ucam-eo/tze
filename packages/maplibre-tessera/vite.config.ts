@@ -9,7 +9,7 @@ export default defineConfig({
       fileName: 'index',
     },
     rolldownOptions: {
-      external: ['maplibre-gl'],
+      external: ['maplibre-gl', '@ucam-eo/tessera'],
     },
   },
 });

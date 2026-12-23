@@ -20,11 +20,9 @@
       if (prevTool === 'segmenter') segmentVisible.set(false);
       get(displayManager)?.clearClassificationOverlays();
       if (tool === 'segmenter') segmentVisible.set(true);
-      if (tool === 'explorer') {
-        roiDrawing.set(false);  // disable selection in explorer mode
-      } else {
-        roiDrawing.set(true);   // re-enable selection in other modes
-      }
+      // Regions are for the analysis tools. Those leave drawing to its buttons,
+      // so that a click on the map only ever does what the tool says.
+      if (tool === 'explorer') roiDrawing.set(false);
       if (tool === 'similarity') similarityRef?.restoreOverlays();
     }
     prevTool = tool;

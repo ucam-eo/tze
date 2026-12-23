@@ -24,6 +24,9 @@ export class MaplibreTesseraManager {
   private displayOpts: MaplibreDisplayOptions;
   private map: MaplibreMap | null = null;
   private readonly displaySources = new Map<string, MaplibreTesseraSource>();
+  private readonly opening = new Map<string, Promise<MaplibreTesseraSource>>();
+  /** Zones in view that are zoomed too far out to draw. */
+  private readonly gated = new Set<string>();
 
   constructor(manager: SourceManager, options?: MaplibreDisplayOptions) {
     this.manager = manager;
@@ -47,6 +50,8 @@ export class MaplibreTesseraManager {
   remove(opts?: { keepPreview?: boolean }): void {
     for (const ds of this.displaySources.values()) ds.remove(opts);
     this.displaySources.clear();
+    this.gated.clear();
+    this.displayOpts.onPreviewGate?.(false);
     this.manager.close();
     this.map = null;
   }
@@ -62,14 +67,34 @@ export class MaplibreTesseraManager {
    * {@link SourceManager} if it has not been opened yet.
    */
   async getDisplaySource(zoneId: string): Promise<MaplibreTesseraSource> {
-    let ds = this.displaySources.get(zoneId);
+    const ds = this.displaySources.get(zoneId);
     if (ds) return ds;
 
+    // Share an open in progress; a second would add the zone's layers twice.
+    let opening = this.opening.get(zoneId);
+    if (!opening) {
+      opening = this.openDisplaySource(zoneId).finally(() => this.opening.delete(zoneId));
+      this.opening.set(zoneId, opening);
+    }
+    return opening;
+  }
+
+  private async openDisplaySource(zoneId: string): Promise<MaplibreTesseraSource> {
     const source: TesseraSource = await this.manager.getSource(zoneId);
-    ds = new MaplibreTesseraSource(source, { ...this.displayOpts });
+    const ds = new MaplibreTesseraSource(source, {
+      ...this.displayOpts,
+      onPreviewGate: tooFar => this.gate(zoneId, tooFar),
+    });
     if (this.map) await ds.addTo(this.map);
     this.displaySources.set(zoneId, ds);
     return ds;
+  }
+
+  /** Combine the zones' preview gates: any one held back leaves a gap. */
+  private gate(zoneId: string, tooFar: boolean): void {
+    if (tooFar) this.gated.add(zoneId);
+    else this.gated.delete(zoneId);
+    this.displayOpts.onPreviewGate?.(this.gated.size > 0);
   }
 
   /**

@@ -10,8 +10,12 @@
  * shallower depth costs proportionally fewer bytes for identical leading
  * dimensions.
  *
- * Stores without the attribute simply have no depths; callers fall back to
- * the full-depth `embeddings` array.
+ * Other stores keep one array but chunk its band axis, so that reading its
+ * leading bands is itself cheap. Those list the prefixes the model was trained
+ * to support in `embedding_prefixes`, and every depth names `embeddings`.
+ *
+ * Stores with neither simply have no depths; callers fall back to the
+ * full-depth `embeddings` array.
  */
 
 import type { ChunkRef } from './types.js';
@@ -107,10 +111,28 @@ export function groupTilesByChunk(
 }
 
 /**
+ * Shrink a read to the tiles it is for.
+ *
+ * @remarks
+ * The same chunks are fetched either way. This saves dequantising the rest of
+ * a wide chunk when a small region touches only part of it.
+ */
+export function trimToTiles(group: TileGroup, tileH: number, tileW: number): TileGroup {
+  const rows = group.tiles.map(t => t.ci * tileH);
+  const cols = group.tiles.map(t => t.cj * tileW);
+  const r0 = Math.max(group.r0, Math.min(...rows));
+  const c0 = Math.max(group.c0, Math.min(...cols));
+  const r1 = Math.min(group.r0 + group.height, Math.max(...rows) + tileH);
+  const c1 = Math.min(group.c0 + group.width, Math.max(...cols) + tileW);
+  return { ...group, r0, c0, height: r1 - r0, width: c1 - c0 };
+}
+
+/**
  * Read the `geoemb:depths` attribute into validated descriptors.
  *
  * @param attrs - Attributes of the store's root group.
  * @param nBands - Band count of the full-depth embeddings array.
+ * @param bandChunk - Bands per chunk of that array. Defaults to all of them.
  * @returns Declared depths, ascending. Empty when the store declares none.
  *
  * @remarks
@@ -122,8 +144,13 @@ export function groupTilesByChunk(
 export function parseDepths(
   attrs: Record<string, unknown>,
   nBands: number,
+  bandChunk: number = nBands,
 ): DepthDescriptor[] {
-  const raw = attrs['geoemb:depths'];
+  let raw = attrs['geoemb:depths'];
+  const prefixes = attrs['embedding_prefixes'];
+  if (raw === undefined && bandChunk < nBands && Array.isArray(prefixes)) {
+    raw = prefixes.map(dimensions => ({ dimensions, array: 'embeddings' }));
+  }
   if (!Array.isArray(raw)) return [];
 
   const seen = new Set<number>();

@@ -45,13 +45,26 @@
   let error = $state('');
   let gen = 0;
 
-  const depths = $derived($metadata?.geoemb_depths?.map(d => d.dimensions) ?? []);
+  /** Widest chunk, in pixels a side, to read at every depth on offer. */
+  const MAX_CHUNK = 128;
+  /** Depths compared where chunks are wider. 16 dimensions of a 512-pixel chunk
+   *  are about 2.5 MB to download; all 128 would be over 20. */
+  const WIDE_CHUNK_DEPTHS = [4, 8, 16];
+
+  const chunk = $derived($metadata?.storageChunk ?? $metadata?.chunkShape ?? [0, 0, 0]);
+  const depths = $derived.by(() => {
+    const offered = ($metadata?.geoemb_depths ?? []).map(d => d.dimensions);
+    if (Math.max(chunk[0], chunk[1]) <= MAX_CHUNK) return offered;
+    // Any whole number of band chunks can be read, whether or not declared.
+    return WIDE_CHUNK_DEPTHS.filter(d => d % chunk[2] === 0 || offered.includes(d));
+  });
   const selected = $derived($explorerPinned);
   // Identity of the selected shard. Dwelling on the map rewrites the selection
   // store with an equal value, which must not discard a finished comparison.
   const selectionKey = $derived(selected ? `${selected.zoneId}:${selected.ci}_${selected.cj}` : '');
-  /** Ideal cost of one full sweep: every depth over the whole window. */
-  const estimate = $derived(depths.reduce((sum, d) => sum + WINDOW * WINDOW * d, 0));
+  /** Decoded cost of one full sweep: every depth over the chunks in the window. */
+  const estimate = $derived(depths.reduce(
+    (sum, d) => sum + Math.max(WINDOW, chunk[0]) * Math.max(WINDOW, chunk[1]) * d, 0));
 
   // A new shard invalidates everything measured for the old one, cancels any
   // read still in flight, and starts reading the new one. Only an explicit
@@ -87,7 +100,7 @@
       // Every depth is read, even though the deepest one contains all the
       // others: the point is what each array costs to fetch on its own.
       const reads: { depth: number; result: DepthWindowResult }[] = [];
-      for (const depth of src.depths) {
+      for (const depth of depths) {
         const result = await src.fetchDepthWindow({ depth, ...w });
         if (myGen !== gen) return;
         if (result) reads.push({ depth, result });

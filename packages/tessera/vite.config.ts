@@ -9,7 +9,7 @@ export default defineConfig({
       fileName: 'index',
     },
     rolldownOptions: {
-      external: ['proj4', 'zarrita', '@zarrita/storage'],
+      external: ['proj4', 'zarrita', '@zarrita/storage', /^@earthmover\/icechunk/],
     },
   },
 });

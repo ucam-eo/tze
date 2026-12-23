@@ -37,7 +37,7 @@ export const roiTileCount = derived(roiRegions, ($regions) => {
 
 let nextId = 0;
 
-/** Warn above this much decoded embedding data for one region. */
+/** Warn above this much decoded embedding data read for one region. */
 const LARGE_REGION_BYTES = 64 * 1024 * 1024;
 
 let _confirmLargeRegion: ((count: number) => Promise<boolean>) | null = null;
@@ -133,8 +133,8 @@ export async function addRegion(feature: GeoJSON.Feature, { skipConfirm = false 
   // Read the depth once: a mid-load change must not split a region across
   // two widths.
   const depth = get(loadDepth) || get(fullDepth) || undefined;
-  const cs = get(metadata)?.chunkShape;
-  const bytes = cs && depth ? estimateBytes(managedChunks.length, cs[0], cs[1], depth) : 0;
+  const keys = managedChunks.map(c => `${c.zoneId}:${c.ci}_${c.cj}`);
+  const bytes = estimateBytes(keys, get(metadata), depth ?? 0);
 
   if (!skipConfirm && bytes > LARGE_REGION_BYTES && _confirmLargeRegion) {
     const proceed = await _confirmLargeRegion(bytes);

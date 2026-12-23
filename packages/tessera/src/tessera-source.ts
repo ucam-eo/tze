@@ -2,7 +2,7 @@ import { EventEmitter } from './event-emitter.js';
 import { UtmProjection } from './projection.js';
 import { openStore, openArray, fetchRegion, type ZarrStore } from './zarr-reader.js';
 import { dequantiseNCHW } from './dequantise.js';
-import { depthWindowCost, groupTilesByChunk, type DepthWindowResult, type TileGroup } from './depths.js';
+import { depthWindowCost, groupTilesByChunk, trimToTiles, type DepthWindowResult, type TileGroup } from './depths.js';
 import type {
   TesseraOptions,
   StoreMetadata,
@@ -57,6 +57,12 @@ function polyEdgeCrossesRect(
   return false;
 }
 
+/** Dequantised bytes {@link TesseraSource.loadChunks} may hold in transit. */
+const MAX_DECODE_BYTES = 256 * 1024 * 1024;
+
+/** Decoded bytes per spatial chunk that {@link TesseraSource.browseDepth} allows. */
+const BROWSE_BYTES = 6 * 1024 * 1024;
+
 /**
  * Options for {@link TesseraSource.loadChunks}.
  */
@@ -104,6 +110,7 @@ export interface LoadChunksOptions {
 export class TesseraSource extends EventEmitter<TesseraEvents> {
   private readonly url: string;
   private readonly concurrency: number;
+  private readonly year: number | undefined;
   private store: ZarrStore | null = null;
   private proj: UtmProjection | null = null;
   private currentAbort: AbortController | null = null;
@@ -121,6 +128,7 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     super();
     this.url = opts.url;
     this.concurrency = opts.concurrency ?? 4;
+    this.year = opts.year;
   }
 
   // ---------------------------------------------------------------------------
@@ -164,12 +172,19 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
    * Open the Zarr store, read metadata, and prepare the projection.
    *
    * @returns The store metadata.
-   * @throws If the store cannot be opened or is missing required attributes.
+   * @throws If the store cannot be opened or is missing required attributes,
+   *   or has a time axis without the year asked for.
    */
   async open(): Promise<StoreMetadata> {
     this.debug('fetch', `Opening store: ${this.url}`);
-    this.store = await openStore(this.url);
+    const store = await openStore(this.url);
+    // Never stand in another year's embeddings for the one asked for.
+    if (this.year !== undefined && store.meta.years && !store.meta.years.includes(this.year)) {
+      throw new Error(`Zone ${store.meta.utmZone} has no year ${this.year}, or its years could not be read`);
+    }
+    this.store = store;
     this.proj = new UtmProjection(this.store.meta.epsg);
+    if (this.year !== undefined) this.setYear(this.year);
     this.debug('info', `Store opened: zone ${this.store.meta.utmZone}, EPSG:${this.store.meta.epsg}, ${this.store.meta.nBands} bands`);
     this.debug('info', `Shape: ${this.store.meta.shape.join('x')}, chunks: ${this.store.meta.chunkShape.join('x')}`);
     this.emit('metadata-loaded', this.store.meta);
@@ -244,7 +259,13 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
 
     let loaded = 0;
     let succeeded = 0;
-    const concurrency = this.concurrency;
+    // A wide chunk at full depth takes 4 bytes a value to dequantise, over
+    // 100 MB; hold only as many of those at once as the budget allows.
+    const [chunkH, chunkW] = this.store.meta.storageChunk ?? this.store.meta.chunkShape;
+    const concurrency = Math.max(1, Math.min(
+      this.concurrency,
+      Math.floor(MAX_DECODE_BYTES / (chunkH * chunkW * depth * 4)),
+    ));
 
     // Report a whole group at once: at shallow depths one read satisfies
     // several tiles, and progress counts tiles.
@@ -789,8 +810,9 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
    *
    * @param ci - Chunk row index.
    * @param cj - Chunk column index.
+   * @param depth - Leading dimensions to read. Defaults to all of them.
    */
-  async fetchTileEmbeddings(ci: number, cj: number): Promise<{
+  async fetchTileEmbeddings(ci: number, cj: number, depth?: number): Promise<{
     emb: Float32Array;
     nBands: number;
     tileW: number;
@@ -799,7 +821,6 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     if (!this.store) return null;
     const meta = this.store.meta;
     const cs = meta.chunkShape;
-    const nBands = meta.nBands;
     const tilePixels = cs[0] * cs[1];
 
     // Check loaded region first
@@ -807,10 +828,10 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     if (region) {
       const tIdx = (ci - region.ciMin) * region.gridCols + (cj - region.cjMin);
       if (tIdx >= 0 && tIdx < region.loaded.length && region.loaded[tIdx]) {
-        const base = tIdx * tilePixels * nBands;
+        const base = tIdx * tilePixels * region.nBands;
         return {
-          emb: region.emb.slice(base, base + tilePixels * nBands),
-          nBands, tileW: region.tileW, tileH: region.tileH,
+          emb: region.emb.slice(base, base + tilePixels * region.nBands),
+          nBands: region.nBands, tileW: region.tileW, tileH: region.tileH,
         };
       }
     }
@@ -818,6 +839,11 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     // Fetch from store — use global array indices from spatial:transform
     const { globalRow: r0, globalCol: c0 } = this.pixelToGlobal(ci, cj, 0, 0);
     const isV2 = meta.version === 'v2';
+    if (isV2 && depth !== undefined && depth !== meta.nBands) {
+      const w = await this.fetchDepthWindow({ depth, r0, c0, height: cs[0], width: cs[1] });
+      return w && { emb: w.emb, nBands: depth, tileW: cs[1], tileH: cs[0] };
+    }
+    const nBands = meta.nBands;
     const t = meta.timeIndex ?? (meta.years ? meta.years.length - 1 : 0);
 
     const [embView, scaleView] = await Promise.all([
@@ -861,11 +887,52 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     return (this.store?.meta.geoemb_depths ?? []).map(d => d.dimensions);
   }
 
+  /** Whether leading bands can be read without fetching the rest. */
+  private get bandsAreChunked(): boolean {
+    const meta = this.store?.meta;
+    return !!meta?.storageChunk && meta.storageChunk[2] < meta.nBands;
+  }
+
+  /**
+   * Fewest leading dimensions worth reading for a picture of three bands.
+   *
+   * @remarks
+   * One chunk's worth where the band axis is chunked — not a depth the model
+   * was trained for, so not among {@link depths}, but
+   * {@link fetchDepthWindow} accepts it.
+   */
+  get previewDepth(): number {
+    const meta = this.store?.meta;
+    if (!meta) return 0;
+    if (this.bandsAreChunked) {
+      const step = meta.storageChunk![2];
+      return Math.min(meta.nBands, Math.ceil(3 / step) * step);
+    }
+    return this.depths[0] ?? meta.nBands;
+  }
+
+  /**
+   * Deepest depth cheap enough to read whenever the user points at something.
+   *
+   * @remarks
+   * Full depth where chunks are small. Where they span 512 pixels, one
+   * full-depth read would fetch 26 MB to describe a single tile.
+   */
+  get browseDepth(): number {
+    const meta = this.store?.meta;
+    if (!meta) return 0;
+    const [h, w] = meta.storageChunk ?? meta.chunkShape;
+    if (h * w * meta.nBands <= BROWSE_BYTES) return meta.nBands;
+    const cheap = this.depths.filter(d => h * w * d <= BROWSE_BYTES);
+    return cheap[cheap.length - 1] ?? this.depths[0] ?? meta.nBands;
+  }
+
   /**
    * Fetch one pixel window at one matryoshka depth.
    *
    * @param opts - The depth to read and the window to read it over.
-   * @param opts.depth - Dimensions per pixel; must be one of {@link depths}.
+   * @param opts.depth - Dimensions per pixel; must be one of {@link depths},
+   *   unless the store chunks its band axis, when any will do.
    * @param opts.r0 - First row of the window.
    * @param opts.c0 - First column of the window.
    * @param opts.height - Window height in pixels.
@@ -877,10 +944,10 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
    *   store is closed, offers no such depth, or the window is empty.
    *
    * @remarks
-   * Reads the truncated array directly rather than slicing a full-depth
-   * fetch, which is the point: the shallower arrays are byte-exact prefixes
-   * of the full vector, so the values match what a full read would give
-   * while transferring proportionally fewer bytes. Independent of the loaded
+   * Reads the truncated array, or only the chunks holding the leading bands,
+   * rather than slicing a full-depth fetch, which is the point: the values
+   * match what a full read would give while transferring proportionally fewer
+   * bytes. Independent of the loaded
    * embedding region — it neither reads from nor writes to it.
    */
   async fetchDepthWindow(opts: {
@@ -901,7 +968,9 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     // Full depth is always readable from the array the store opened with,
     // even on a store that declares no depths at all.
     const arrayName = declared?.array
-      ?? (depth === this.store.meta.nBands ? 'embeddings' : null);
+      ?? (depth === this.store.meta.nBands
+        || (this.bandsAreChunked && depth > 0 && depth < this.store.meta.nBands)
+        ? 'embeddings' : null);
     if (!arrayName) return null;
 
     const arr = await this.getDepthArray(arrayName);
@@ -912,7 +981,7 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     const c1 = c0 + width;
 
     const [embView, scaleView] = await Promise.all([
-      fetchRegion(arr, [[t, t + 1], null, [r0, r1], [c0, c1]], { signal }),
+      fetchRegion(arr, [[t, t + 1], [0, depth], [r0, r1], [c0, c1]], { signal }),
       fetchRegion(this.store.scalesArr, [[t, t + 1], [r0, r1], [c0, c1]], { signal }),
     ]);
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -1016,21 +1085,23 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
    * @param cj - Chunk column index.
    * @param row - Pixel row within the chunk.
    * @param col - Pixel column within the chunk.
+   * @param depth - Leading dimensions to read. Defaults to all of them; fewer
+   *   saves bytes only where the store chunks its band axis.
    * @returns Array of `{ year, embedding, norm }`, or empty if not v2 / no data.
    */
   async fetchTemporalPixel(
-    ci: number, cj: number, row: number, col: number,
+    ci: number, cj: number, row: number, col: number, depth?: number,
   ): Promise<{ year: number; embedding: Float32Array; norm: number }[]> {
     if (!this.store) return [];
     const meta = this.store.meta;
     if (meta.version !== 'v2' || !meta.years?.length) return [];
 
     const T = meta.years.length;
-    const nBands = meta.nBands;
+    const nBands = Math.min(depth ?? meta.nBands, meta.nBands);
     const { globalRow: r0, globalCol: c0 } = this.pixelToGlobal(ci, cj, row, col);
 
     const [embView, scaleView] = await Promise.all([
-      fetchRegion(this.store.embArr, [null, null, [r0, r0 + 1], [c0, c0 + 1]]),
+      fetchRegion(this.store.embArr, [null, [0, nBands], [r0, r0 + 1], [c0, c0 + 1]]),
       fetchRegion(this.store.scalesArr, [null, [r0, r0 + 1], [c0, c0 + 1]]),
     ]);
 
@@ -1127,11 +1198,12 @@ export class TesseraSource extends EventEmitter<TesseraEvents> {
     const arr = await this.getDepthArray(name);
     const arrChunks = arr.chunks as number[];
 
-    return groupTilesByChunk(
+    const groups = groupTilesByChunk(
       chunks, tileH, tileW,
       arrChunks[2], arrChunks[3],
       meta.shape[0], meta.shape[1],
     );
+    return groups.map(g => trimToTiles(g, tileH, tileW));
   }
 
   /**

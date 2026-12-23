@@ -3,6 +3,8 @@ import { withRangeCoalescing, withRequestCoalescing } from './coalescing.js';
 import { withRetry } from './retry.js';
 import type { StoreMetadata } from './types.js';
 import { parseDepths } from './depths.js';
+import { decodeYears } from './years.js';
+import { openIcechunk, parseIcechunkUrl } from './icechunk.js';
 
 /**
  * Parse a geoemb:model URL into a human-readable name + version.
@@ -29,6 +31,26 @@ export function parseModelName(url: string): string {
   } catch { return url; }
 }
 
+/** Widest chunk, in pixels a side, still used directly as a region tile. */
+const MAX_TILE = 128;
+
+/** Region tile side for arrays whose chunks are wider than {@link MAX_TILE}. */
+const SPLIT_TILE = 64;
+
+/**
+ * Choose the region tile for an array's spatial chunk.
+ *
+ * @remarks
+ * A region selects, loads and stores whole tiles, so a tile the size of a
+ * 512-pixel chunk would make the smallest selection 5 km wide and 134 MB at
+ * full depth. Wide chunks are split; reads are still grouped by chunk.
+ */
+export function regionTile(chunkH: number, chunkW: number): [number, number] {
+  const splits = Math.max(chunkH, chunkW) > MAX_TILE
+    && chunkH % SPLIT_TILE === 0 && chunkW % SPLIT_TILE === 0;
+  return splits ? [SPLIT_TILE, SPLIT_TILE] : [chunkH, chunkW];
+}
+
 /**
  * Opened Zarr v3 store with discovered arrays and metadata.
  *
@@ -49,7 +71,7 @@ export interface ZarrStore {
   /** Per-pixel dequantisation scales. v1: `[H, W]`, v2: `[T, H, W]`. */
   scalesArr: zarr.Array<zarr.DataType>;
 
-  /** Root location of the zone group, for opening further arrays lazily. */
+  /** Location of the zone's arrays, for opening further ones lazily. */
   rootLoc: zarr.Location<zarr.Readable>;
 }
 
@@ -80,10 +102,38 @@ function getParentAttrs(parentUrl: string): Promise<Record<string, unknown>> {
   return p;
 }
 
+/** Locate a zone's group, and how to read its store's root attributes. */
+async function openZone(url: string): Promise<{
+  zoneLoc: zarr.Location<zarr.Readable>;
+  parentAttrs: () => Promise<Record<string, unknown>>;
+}> {
+  const ice = parseIcechunkUrl(url);
+  if (ice) {
+    const { root } = await openIcechunk(ice.repoUrl);
+    return {
+      zoneLoc: root.resolve(ice.path),
+      parentAttrs: async () => (await zarr.open.v3(root, { kind: 'group' })).attrs,
+    };
+  }
+
+  const store = await zarr.extendStore(
+    new zarr.FetchStore(url),
+    withRetry,
+    withRequestCoalescing,
+    withRangeCoalescing,
+  );
+  const parentUrl = url.replace(/\/[^/]+\/?$/, '');
+  return {
+    zoneLoc: zarr.root(store),
+    parentAttrs: async () => (parentUrl !== url ? getParentAttrs(parentUrl) : {}),
+  };
+}
+
 /**
- * Open a TESSERA Zarr v3 store over HTTP.
+ * Open one zone of a TESSERA Zarr v3 store over HTTP.
  *
- * @param url - Store root URL.
+ * @param url - Zone URL: either a Zarr group, or a path into an Icechunk
+ *   repository such as `https://host/store.icechunk/utm33`.
  * @returns Opened store with array handles and metadata.
  *
  * @remarks
@@ -98,27 +148,29 @@ function getParentAttrs(parentUrl: string): Promise<Record<string, unknown>> {
  * before it reaches `zarr.json`. TESSERA stores are always v3.
  */
 export async function openStore(url: string): Promise<ZarrStore> {
-  const store = await zarr.extendStore(
-    new zarr.FetchStore(url),
-    withRetry,
-    withRequestCoalescing,
-    withRangeCoalescing,
-  );
-  const rootLoc = zarr.root(store);
+  const { zoneLoc, parentAttrs } = await openZone(url);
 
-  const [group, embArr, scalesArr] = await Promise.all([
-    zarr.open.v3(rootLoc, { kind: 'group' }),
-    zarr.open.v3(rootLoc.resolve('embeddings'), { kind: 'array' }),
-    zarr.open.v3(rootLoc.resolve('scales'), { kind: 'array' }),
+  // Some stores keep their arrays in the zone group; others keep them in a
+  // subgroup per resolution, listed finest first under `multiscales`.
+  const openArrays = (loc: zarr.Location<zarr.Readable>) => Promise.all([
+    zarr.open.v3(loc.resolve('embeddings'), { kind: 'array' }),
+    zarr.open.v3(loc.resolve('scales'), { kind: 'array' }),
   ]);
+  const isIcechunk = parseIcechunkUrl(url) !== null;
+  // Over plain HTTP each read is a round trip, so guess the flat layout.
+  const flat = isIcechunk ? null : openArrays(zoneLoc);
+  flat?.catch(() => { /* awaited below */ });
+  const group = await zarr.open.v3(zoneLoc, { kind: 'group' });
   const attrs = group.attrs as Record<string, unknown>;
+  const level = (attrs['multiscales'] as { layout?: { asset?: string }[] } | undefined)
+    ?.layout?.[0]?.asset;
+  const rootLoc = isIcechunk && level ? zoneLoc.resolve(level) : zoneLoc;
+  const [embArr, scalesArr] = await (flat ?? openArrays(rootLoc));
 
   // --- Read geoemb: convention fields from parent root group ---
   // geoemb attributes live on the root store (e.g. store.zarr), not the
   // per-zone subgroup (e.g. store.zarr/utm30).
-  const parentUrl = url.replace(/\/[^/]+\/?$/, '');
-  const geoemAttrs: Record<string, unknown> =
-    parentUrl !== url ? await getParentAttrs(parentUrl) : {};
+  const geoemAttrs = await parentAttrs();
 
   const geoemType = geoemAttrs['geoemb:type'] as string | undefined;
   const geoemDimensions = geoemAttrs['geoemb:dimensions'] as number | undefined;
@@ -206,7 +258,7 @@ export async function openStore(url: string): Promise<ZarrStore> {
   // Matryoshka depths. The truncated arrays are NCHW-only, so a store using
   // the older HWB layout is treated as having none regardless of the attribute.
   const depths = isV2
-    ? parseDepths(geoemAttrs, (embArr.shape[1] as number) ?? 0)
+    ? parseDepths(geoemAttrs, (embArr.shape[1] as number) ?? 0, embArr.chunks[1])
     : [];
 
   let meta: StoreMetadata;
@@ -221,7 +273,7 @@ export async function openStore(url: string): Promise<ZarrStore> {
     try {
       const timeArr = await zarr.open.v3(rootLoc.resolve('time'), { kind: 'array' });
       const timeData = await zarr.get(timeArr, [null]);
-      years = Array.from(timeData.data as Int32Array);
+      years = decodeYears(timeData.data as Int32Array | BigInt64Array, timeArr.attrs['units']);
     } catch {
       // Fallback: generate [0, 1, ..., T-1] if time array not readable
       years = Array.from({ length: T }, (_, i) => i);
@@ -233,7 +285,8 @@ export async function openStore(url: string): Promise<ZarrStore> {
       epsg,
       transform,
       shape: [H, W, nBands],
-      chunkShape: [chunks[2], chunks[3], chunks[1]],
+      chunkShape: [...regionTile(chunks[2], chunks[3]), chunks[1]],
+      storageChunk: [chunks[2], chunks[3], chunks[1]],
       nBands,
       version: 'v2',
       years,

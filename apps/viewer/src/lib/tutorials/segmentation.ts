@@ -1,6 +1,8 @@
 import type { TutorialDef } from '../tutorial';
 import { segmentPolygons } from '../../stores/segmentation';
-import { addRegion } from '../../stores/drawing';
+import { openDataset } from '../../stores/stac';
+import { endTutorial } from '../../stores/tutorial';
+import { SOLAR_FARMS, loadBox } from './regions';
 
 export const segmentationTutorial: TutorialDef = {
   id: 'segmentation',
@@ -34,6 +36,18 @@ export const segmentationTutorial: TutorialDef = {
         // Clear previous segmentation state
         segmentPolygons.set({ type: 'FeatureCollection', features: [] });
         await new Promise((r) => setTimeout(r, 300));
+      },
+      trigger: { kind: 'action-complete' },
+    },
+    {
+      id: 'switch-dataset',
+      title: 'Switching to v1.0',
+      description:
+        'The solar panel detector works on TESSERA v1.0 embeddings, so we\'ll open that dataset.\n' +
+        'You can go back to another version from the menu at the top right afterwards.',
+      action: async () => {
+        // Each version's embeddings are different, and the model reads v1.0's.
+        if (!await openDataset('v1.0')) endTutorial();
       },
       trigger: { kind: 'action-complete' },
     },
@@ -81,39 +95,7 @@ export const segmentationTutorial: TutorialDef = {
       description:
         'Downloading a small region of per-pixel embeddings.\n' +
         'Each pixel has a 128-dimensional embedding vector — the model uses these as input features instead of raw spectral bands.',
-      action: async (ctx) => {
-        const center = ctx.manager.getChunkAtLngLat(0.30, 52.27);
-        if (!center) return;
-
-        // Build a rectangle polygon covering a ~22×22 grid, shifted east
-        // by 10 chunks to centre on solar panel installations
-        const buf = 11;
-        const cjShift = 10;
-        const tlCorners = ctx.manager.getChunkBoundsLngLat(center.zoneId, center.ci - buf, center.cj - buf + cjShift);
-        const brCorners = ctx.manager.getChunkBoundsLngLat(center.zoneId, center.ci + buf, center.cj + buf + cjShift);
-        if (!tlCorners || !brCorners) return;
-
-        const west = tlCorners[0][0], north = tlCorners[0][1];
-        const east = brCorners[2][0], south = brCorners[2][1];
-
-        const feature: GeoJSON.Feature = {
-          type: 'Feature',
-          properties: {},
-          geometry: {
-            type: 'Polygon',
-            coordinates: [[[west, north], [east, north], [east, south], [west, south], [west, north]]],
-          },
-        };
-
-        // Zoom out to show the full region, then pause to let map tiles settle
-        ctx.map.fitBounds([[west, south], [east, north]], { padding: 120, duration: 1200 });
-        await new Promise((r) => setTimeout(r, 2000));
-
-        await addRegion(feature, { skipConfirm: true });
-
-        // Zoom in closer once loading is complete
-        ctx.map.fitBounds([[west, south], [east, north]], { padding: 60, duration: 1500 });
-      },
+      action: (ctx) => loadBox(ctx, SOLAR_FARMS, { padding: [120, 60], settle: 2000 }),
       trigger: { kind: 'action-complete' },
     },
     {
@@ -211,7 +193,7 @@ export const segmentationTutorial: TutorialDef = {
         '1. Load tile embeddings from Zarr\n' +
         '2. Run a UNet detection model in the browser (ONNX/WASM)\n' +
         '3. Inspect and threshold the results\n\n' +
-        'The model uses the same 128-d TESSERA embeddings as Similarity Search and Classification.\n' +
+        'You are now viewing v1.0; pick another version from the menu at the top right.\n' +
         'Try the other tutorials to explore those workflows!',
       trigger: { kind: 'click' },
     },

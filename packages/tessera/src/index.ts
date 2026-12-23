@@ -14,6 +14,8 @@ export type { RangeCoalescingOptions } from './coalescing.js';
 export { withRetry, onNetworkActivity, getNetworkActivity } from './retry.js';
 export type { RetryOptions, NetworkActivity } from './retry.js';
 export type { ZarrStore } from './zarr-reader.js';
+export { parseIcechunkUrl, readIcechunkCatalog } from './icechunk.js';
+export type { IcechunkLocation, IcechunkCatalog } from './icechunk.js';
 
 export type { LoadChunksOptions } from './tessera-source.js';
 

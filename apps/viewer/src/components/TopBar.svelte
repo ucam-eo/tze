@@ -3,7 +3,7 @@
     Search, Crosshair, BoxSelect, Pentagon, Save, FolderOpen, User,
     X, Trash2, Upload, Download, Tags, Scan, ChevronDown, Layers,
     Sun, Moon,
-  } from 'lucide-svelte';
+  } from '@lucide/svelte';
   import { catalogStatus, catalogUrl, availableYears, activeYear, switchYear, loadCatalog, DATASET_VERSIONS } from '../stores/stac';
   import { metadata, loading, networkActivity } from '../stores/zarr';
   import { mapInstance } from '../stores/map';
@@ -197,6 +197,9 @@
   }
 
   // --- Drawing ---
+  /** Explorer inspects single tiles, and has no use for regions. */
+  const canDraw = $derived($activeTool !== 'explorer');
+
   function toggleDraw(mode: DrawMode) {
     if ($roiDrawing && $drawMode === mode) {
       $roiDrawing = false;
@@ -236,12 +239,8 @@
   );
 
   /** Decoded size of re-reading every shallow region at full depth. */
-  const upgradeBytes = $derived.by(() => {
-    const cs = $metadata?.chunkShape;
-    if (!cs || !$fullDepth) return 0;
-    const tiles = $roiRegions.reduce((n, r) => n + r.chunkKeys.length, 0);
-    return estimateBytes(tiles, cs[0], cs[1], $fullDepth);
-  });
+  const upgradeBytes = $derived(
+    estimateBytes($roiRegions.flatMap(r => r.chunkKeys), $metadata, $fullDepth));
 
   async function runUpgrade() {
     upgrading = true;
@@ -316,7 +315,7 @@
   const status = $derived.by(() => {
     if ($catalogStatus !== 'loaded') return { text: 'Connect to catalog', color: 'text-gray-600' };
     if ($roiDrawing) {
-      const hint = $drawMode === 'polygon' ? 'Click to draw polygon' : 'Drag to draw rectangle';
+      const hint = $drawMode === 'polygon' ? 'Click to add corners, then the first one to finish' : 'Drag to draw a rectangle';
       return { text: hint, color: 'text-term-cyan animate-pulse' };
     }
     if ($upgradeState.kind === 'error') {
@@ -334,7 +333,9 @@
       const count = $roiLoading.total > 0 ? ` ${$roiLoading.loaded}/${$roiLoading.total}` : '';
       return { text: `Loading${count}${at}`, color: 'text-term-cyan' };
     }
-    if ($roiTileCount === 0) return { text: 'Draw a region to load embeddings', color: 'text-gray-500' };
+    if ($activeTool === 'explorer') return { text: 'Click the map to inspect a tile', color: 'text-gray-500' };
+    if ($roiTileCount === 0) return { text: 'Pick a shape on the left and draw a region', color: 'text-amber-400/80' };
+    if ($activeTool === 'similarity' && !$simSelectedPixel) return { text: 'Click a pixel to find similar ones', color: 'text-gray-400' };
     if ($loadedDepth && $availableDepths.length > 1) {
       const full = $loadedDepth === $fullDepth;
       return {
@@ -343,9 +344,7 @@
       };
     }
     if ($activeTool === 'similarity') {
-      return $simSelectedPixel
-        ? { text: 'Similarity search active', color: 'text-purple-400' }
-        : { text: 'Click pixel to search', color: 'text-gray-400' };
+      return { text: 'Similarity search active', color: 'text-purple-400' };
     }
     if ($activeTool === 'classifier') {
       return $activeClass
@@ -375,7 +374,8 @@
   <div class="w-px h-4 bg-gray-700/40 hidden sm:block"></div>
 
   <!-- Drawing tools -->
-  <div class="flex items-center gap-0.5">
+  <div class="flex items-center gap-0.5"
+       title={canDraw ? undefined : 'Choose Similar, Classify or Segment to draw a region'}>
     {#each [
       { mode: 'rectangle' as DrawMode, icon: BoxSelect, tip: 'Rectangle' },
       { mode: 'polygon' as DrawMode, icon: Pentagon, tip: 'Polygon' },
@@ -384,14 +384,16 @@
       {@const isSelected = $drawMode === tool.mode && !$roiDrawing}
       <button
         onclick={() => toggleDraw(tool.mode)}
+        disabled={!canDraw}
         class="flex items-center justify-center w-7 h-7 rounded
-               border transition-all
+               border transition-all disabled:opacity-30 disabled:pointer-events-none
                {isActive
                  ? 'text-term-cyan border-term-cyan/60 bg-term-cyan/10 shadow-[0_0_6px_rgba(0,229,255,0.15)]'
                  : isSelected
                    ? 'text-term-cyan/50 border-term-cyan/25 bg-term-cyan/5'
                    : 'text-gray-300 border-gray-600 hover:text-white hover:border-gray-400 hover:bg-gray-800/50'}"
         title={tool.tip}
+        aria-pressed={isActive}
       >
         <tool.icon size={15} />
       </button>

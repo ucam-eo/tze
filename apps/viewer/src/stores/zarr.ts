@@ -58,6 +58,8 @@ export function clearLoading(): void {
 }
 export const status = writable('Ready');
 export const globalPreviewUrl = writable<string>('');
+/** The map is zoomed too far out to draw a preview from the embeddings. */
+export const previewTooFar = writable(false);
 export const globalPreviewBounds = writable<[number, number, number, number] | null>(null);
 
 /**

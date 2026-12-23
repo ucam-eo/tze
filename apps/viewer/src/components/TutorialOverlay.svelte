@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { X, GripHorizontal } from 'lucide-svelte';
+  import { X, GripHorizontal } from '@lucide/svelte';
   import { get } from 'svelte/store';
   import { untrack } from 'svelte';
   import {

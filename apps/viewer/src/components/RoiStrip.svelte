@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Pentagon, BoxSelect, X, Plus, Trash2, Download, Upload } from 'lucide-svelte';
+  import { Pentagon, BoxSelect, X, Plus, Trash2, Download, Upload } from '@lucide/svelte';
   import { roiDrawing, drawMode, roiRegions, roiLoading, roiTileCount, clearAllRegions, removeRegion, addRegion, type DrawMode } from '../stores/drawing';
 
   const modes: { id: DrawMode; icon: typeof BoxSelect; tip: string }[] = [

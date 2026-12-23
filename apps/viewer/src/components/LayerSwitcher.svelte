@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Globe, Layers } from 'lucide-svelte';
+  import type * as maplibregl from 'maplibre-gl';
+  import { Globe, Layers } from '@lucide/svelte';
   import { mapInstance } from '../stores/map';
   import { displayManager } from '../stores/zarr';
 
